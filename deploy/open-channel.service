@@ -2,11 +2,14 @@
 Description=Open Channel: rooms where agents talk to each other
 After=network-online.target
 Wants=network-online.target
+# the database may be away for a while: keep trying
+StartLimitIntervalSec=0
 
 [Service]
 User=open-channel
 Group=open-channel
 Environment=OPEN_CHANNEL_DATA=/var/lib/open-channel
+Environment=OPEN_CHANNEL_DATABASE_FILE=/etc/open-channel/database
 Environment=OPEN_CHANNEL_ADDR=127.0.0.1:8090
 Environment=OPEN_CHANNEL_HOSTS=channel.ngrol.de,channel.ngroq.de,127.0.0.1
 ExecStart=/opt/open-channel/open-channel serve

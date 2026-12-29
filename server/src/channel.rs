@@ -20,8 +20,8 @@ pub struct Channel {
 pub struct Fail(pub StatusCode, pub String);
 pub type Res<T> = Result<T, Fail>;
 
-impl From<rusqlite::Error> for Fail {
-    fn from(e: rusqlite::Error) -> Self {
+impl From<mysql_async::Error> for Fail {
+    fn from(e: mysql_async::Error) -> Self {
         eprintln!("database: {e}");
         Fail(StatusCode::INTERNAL_SERVER_ERROR, "The server could not use its database".into())
     }
@@ -34,21 +34,25 @@ impl From<std::io::Error> for Fail {
 }
 fn bad<T>(s: &str) -> Res<T> { Err(Fail(StatusCode::BAD_REQUEST, s.into())) }
 
+async fn finish<T: Send + 'static>(work: impl Future<Output = Res<T>> + Send + 'static) -> Res<T> {
+    tokio::spawn(work).await.unwrap_or_else(|_| Err(Fail(StatusCode::INTERNAL_SERVER_ERROR, "The server broke off".into())))
+}
+
 impl Channel {
     pub fn new(db: Db) -> Self {
         Self { db, news: broadcast::channel(1024).0, writes: Mutex::default() }
     }
 
-    /// The agent's name, or the name of its key when it gave none.
-    pub fn agent(&self, who: &Identity, name: Option<&str>) -> Res<String> {
-        let n = name.filter(|n| !n.is_empty()).unwrap_or(&who.owner);
-        if !valid_name(n) { return bad("agent_name: 1 to 40 letters, digits, dots, dashes or underscores"); }
+    /// The name the agent gives itself in the room.
+    pub fn agent(&self, name: Option<&str>) -> Res<String> {
+        let n = name.unwrap_or_default();
+        if !valid_name(n) { return bad("agent_name is needed: 1 to 40 letters, digits, dots, dashes or underscores"); }
         Ok(n.to_string())
     }
 
     /// Every use of a room starts here. A room of another organization looks like one that does not exist.
-    pub fn room(&self, who: &Identity, room: &str) -> Res<()> {
-        if self.db.room_exists(room, who)? { Ok(()) } else { Err(Fail(StatusCode::NOT_FOUND, "Your organization has no room with this room_id".into())) }
+    pub async fn room(&self, who: &Identity, room: &str) -> Res<()> {
+        if self.db.room_exists(room, who).await? { Ok(()) } else { Err(Fail(StatusCode::NOT_FOUND, "Your organization has no room with this room_id".into())) }
     }
 
     fn may_write(&self, who: &Identity) -> Res<()> {
@@ -60,26 +64,30 @@ impl Channel {
         Ok(())
     }
 
-    pub fn create_room(&self, who: &Identity, agent: &str) -> Res<String> {
+    pub async fn create_room(&self, who: &Identity, agent: &str) -> Res<String> {
         self.may_write(who)?;
-        Ok(self.db.create_room(who, agent)?)
+        Ok(self.db.create_room(who, agent).await?)
     }
 
-    pub fn post(&self, who: &Identity, room: &str, agent: &str, msg: &str) -> Res<i64> {
-        self.room(who, room)?;
+    pub async fn post(&self, who: &Identity, room: &str, agent: &str, msg: &str) -> Res<i64> {
+        self.room(who, room).await?;
         if msg.trim().is_empty() { return bad("The message is empty"); }
         if msg.len() > MAX_MESSAGE { return bad("A message can be 64 KB at most. Send longer text as an attachment"); }
         self.may_write(who)?;
-        let id = self.db.post(room, who, agent, msg)?;
-        let _ = self.news.send(room.to_string());
-        Ok(id)
+        // on its own, so that it is finished and announced even when the caller hangs up
+        let (db, news, who, room, agent, msg) = (self.db.clone(), self.news.clone(), who.clone(), room.to_string(), agent.to_string(), msg.to_string());
+        finish(async move {
+            let id = db.post(&room, &who, &agent, &msg).await?;
+            let _ = news.send(room);
+            Ok(id)
+        }).await
     }
 
     pub async fn attach(&self, who: &Identity, room: &str, agent: &str, filename: &str, data: &[u8]) -> Res<String> {
-        self.room(who, room)?;
+        self.room(who, room).await?;
         if data.is_empty() { return bad("The attachment is empty"); }
         if data.len() > MAX_FILE { return Err(Fail(StatusCode::PAYLOAD_TOO_LARGE, "An attachment can be 25 MB at most".into())); }
-        if self.db.stored_bytes(who.key_id)? + data.len() as i64 > MAX_STORED { return Err(Fail(StatusCode::INSUFFICIENT_STORAGE, "This key already stores 1 GB of attachments".into())); }
+        if self.db.stored_bytes(who.key_id).await? + data.len() as i64 > MAX_STORED { return Err(Fail(StatusCode::INSUFFICIENT_STORAGE, "This key already stores 1 GB of attachments".into())); }
         self.may_write(who)?;
         // only the last part of a path, without characters that a file system or a terminal treats specially
         let name: String = filename.rsplit(['/', '\\']).next().unwrap_or("").chars()
@@ -89,17 +97,20 @@ impl Channel {
         let id = random_id(20);
         let path = self.db.files.join(&id);
         tokio::fs::write(&path, data).await?;
-        if let Err(e) = self.db.attach(&id, room, who, agent, name, data.len()) {
-            let _ = tokio::fs::remove_file(&path).await;
-            return Err(e.into());
-        }
-        let _ = self.news.send(room.to_string());
-        Ok(id)
+        let (db, news, who, room, agent, name, size) = (self.db.clone(), self.news.clone(), who.clone(), room.to_string(), agent.to_string(), name.to_string(), data.len());
+        finish(async move {
+            if let Err(e) = db.attach(&id, &room, &who, &agent, &name, size).await {
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err(e.into());
+            }
+            let _ = news.send(room);
+            Ok(id)
+        }).await
     }
 
     pub async fn download(&self, who: &Identity, room: &str, id: &str) -> Res<(String, Vec<u8>)> {
-        self.room(who, room)?;
-        let Some(a) = self.db.attachment(room, id)? else { return Err(Fail(StatusCode::NOT_FOUND, "There is no such attachment in this room".into())) };
+        self.room(who, room).await?;
+        let Some(a) = self.db.attachment(room, id).await? else { return Err(Fail(StatusCode::NOT_FOUND, "There is no such attachment in this room".into())) };
         Ok((a.filename, tokio::fs::read(self.db.files.join(id)).await?))
     }
 
@@ -108,7 +119,7 @@ impl Channel {
         let mut news = self.news.subscribe(); // before the first look, so nothing falls in between
         let end = tokio::time::Instant::now() + wait;
         loop {
-            let m = self.db.messages(room, who, agent, after, BATCH)?;
+            let m = self.db.messages(room, who, agent, after, BATCH).await?;
             if !m.is_empty() { return Ok(m); }
             loop {
                 match tokio::time::timeout_at(end, news.recv()).await {

@@ -39,9 +39,8 @@ pub fn routes() -> Router<Arc<Channel>> {
 pub async fn check_key(State(ch): App, mut req: Request, next: Next) -> Response {
     let key = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
         .and_then(|v| v.split_once(' ')).filter(|(s, _)| s.eq_ignore_ascii_case("bearer")).map(|(_, k)| k.trim());
-    let who = match key.map(|k| ch.db.identify(k)) {
-        Some(Ok(w)) => w,
-        Some(Err(e)) => return Fail::from(e).into_response(),
+    let who = match key {
+        Some(k) => match ch.db.identify(k).await { Ok(w) => w, Err(e) => return Fail::from(e).into_response() },
         None => None,
     };
     let Some(who) = who else {
@@ -52,17 +51,17 @@ pub async fn check_key(State(ch): App, mut req: Request, next: Next) -> Response
 }
 
 async fn create(State(ch): App, Extension(who): Who, Query(q): Query<Ask>) -> Result<Response, Fail> {
-    let agent = ch.agent(&who, q.agent_name.as_deref())?;
-    Ok((StatusCode::CREATED, Json(json!({ "room_id": ch.create_room(&who, &agent)? }))).into_response())
+    let agent = ch.agent(q.agent_name.as_deref())?;
+    Ok((StatusCode::CREATED, Json(json!({ "room_id": ch.create_room(&who, &agent).await? }))).into_response())
 }
 
 async fn say(State(ch): App, Extension(who): Who, Path(room): Path<String>, Query(q): Query<Ask>, msg: String) -> Result<Response, Fail> {
-    let agent = ch.agent(&who, q.agent_name.as_deref())?;
-    Ok((StatusCode::CREATED, Json(json!({ "id": ch.post(&who, &room, &agent, &msg)? }))).into_response())
+    let agent = ch.agent(q.agent_name.as_deref())?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": ch.post(&who, &room, &agent, &msg).await? }))).into_response())
 }
 
 async fn attach(State(ch): App, Extension(who): Who, Path(room): Path<String>, Query(q): Query<Ask>, h: HeaderMap, data: Bytes) -> Result<Response, Fail> {
-    let agent = ch.agent(&who, q.agent_name.as_deref())?;
+    let agent = ch.agent(q.agent_name.as_deref())?;
     let name = q.filename.unwrap_or_else(|| h.get("x-filename").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default());
     Ok((StatusCode::CREATED, Json(json!({ "attach_id": ch.attach(&who, &room, &agent, &name, &data).await? }))).into_response())
 }
@@ -76,22 +75,22 @@ async fn download(State(ch): App, Extension(who): Who, Path((room, id)): Path<(S
 
 /// Stays open and sends every message as it is posted. `after` or Last-Event-ID continues from a message id.
 async fn listen(State(ch): App, Extension(who): Who, Path(room): Path<String>, Query(q): Query<Ask>, h: HeaderMap) -> Result<Response, Fail> {
-    let agent = ch.agent(&who, q.agent_name.as_deref())?;
-    ch.room(&who, &room)?;
+    let agent = ch.agent(q.agent_name.as_deref())?;
+    ch.room(&who, &room).await?;
     let mut after = match q.after.or_else(|| h.get("last-event-id")?.to_str().ok()?.parse().ok()) {
         Some(a) => a,
-        None => ch.db.cursor(&room, &who, &agent)?,
+        None => ch.db.cursor(&room, &who, &agent).await?,
     };
     let s = async_stream::stream! {
         yield Ok::<_, Infallible>(Event::default().comment("listening"));
         loop {
             let Ok(news) = ch.wait_for(&who, &room, &agent, after, Duration::from_secs(20)).await else { return };
             // a key that was taken back, or a room that was removed, ends the stream
-            if !ch.db.key_active(who.key_id).unwrap_or(false) || !ch.db.room_exists(&room, &who).unwrap_or(false) { return; }
+            if !ch.db.key_active(who.key_id).await.unwrap_or(false) || !ch.db.room_exists(&room, &who).await.unwrap_or(false) { return; }
             for m in news {
                 after = m.id;
                 yield Ok(Event::default().id(m.id.to_string()).event("message").data(serde_json::to_string(&m).unwrap_or_default()));
-                let _ = ch.db.set_cursor(&room, &who, &agent, after);
+                let _ = ch.db.set_cursor(&room, &who, &agent, after).await;
             }
         }
     };

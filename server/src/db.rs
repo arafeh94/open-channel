@@ -1,11 +1,21 @@
-//! The open_channel database: keys, rooms, messages, attachments and how far each agent has read.
-use rusqlite::{Connection, OptionalExtension, Result, params};
+//! The open_channel database (MySQL HeatWave): keys, rooms, messages, attachments and how far each agent has read.
+//! The attached files themselves are in a folder on the server.
+use mysql_async::{Conn, Opts, OptsBuilder, Pool, SslOpts, TxOpts, params, prelude::Queryable};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{path::{Path, PathBuf}, sync::{Mutex, MutexGuard}};
+use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
+use tokio::sync::Mutex;
 
+/// Messages and attachments are removed after this many days.
+pub const KEEP_DAYS: u32 = 7;
+
+pub type Result<T> = std::result::Result<T, mysql_async::Error>;
+
+#[derive(Clone)]
 pub struct Db {
-    conn: Mutex<Connection>,
+    pool: Pool,
+    /// One write into rooms at a time: message ids then become visible in order, and a listener never skips one.
+    writing: Arc<Mutex<()>>,
     pub files: PathBuf,
 }
 
@@ -36,31 +46,58 @@ pub struct Attachment {
     pub filename: String,
 }
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS organizations (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')));
-CREATE TABLE IF NOT EXISTS keys (
-  id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES organizations(id), name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')), last_used_at TEXT, revoked_at TEXT,
-  UNIQUE (org_id, name));
-CREATE TABLE IF NOT EXISTS rooms (
-  id TEXT PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES organizations(id), key_id INTEGER NOT NULL REFERENCES keys(id), agent TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')));
-CREATE TABLE IF NOT EXISTS attachments (
-  id TEXT PRIMARY KEY, room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE, key_id INTEGER NOT NULL REFERENCES keys(id),
-  filename TEXT NOT NULL, size INTEGER NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')));
-CREATE TABLE IF NOT EXISTS messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
-  key_id INTEGER NOT NULL REFERENCES keys(id), agent TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL,
-  attach_id TEXT REFERENCES attachments(id) ON DELETE CASCADE,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')));
-CREATE INDEX IF NOT EXISTS messages_room ON messages(room_id, id);
-CREATE TABLE IF NOT EXISTS cursors (
-  room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE, key_id INTEGER NOT NULL REFERENCES keys(id),
-  agent TEXT NOT NULL, last_id INTEGER NOT NULL, PRIMARY KEY (room_id, key_id, agent));
-";
+// Names and ids are compared exactly; an organization's name without regard to upper and lower case.
+const SCHEMA: [&str; 6] = [
+"CREATE TABLE IF NOT EXISTS organizations (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(60) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci NOT NULL UNIQUE,
+  created_at DATETIME NOT NULL DEFAULT (UTC_TIMESTAMP()))",
+"CREATE TABLE IF NOT EXISTS api_keys (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT, org_id BIGINT NOT NULL, name VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  key_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+  created_at DATETIME NOT NULL DEFAULT (UTC_TIMESTAMP()), last_used_at DATETIME, revoked_at DATETIME,
+  UNIQUE (org_id, name), FOREIGN KEY (org_id) REFERENCES organizations(id))",
+"CREATE TABLE IF NOT EXISTS rooms (
+  id VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, org_id BIGINT NOT NULL, key_id BIGINT NOT NULL,
+  agent VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT (UTC_TIMESTAMP()), INDEX (created_at),
+  FOREIGN KEY (org_id) REFERENCES organizations(id), FOREIGN KEY (key_id) REFERENCES api_keys(id))",
+"CREATE TABLE IF NOT EXISTS attachments (
+  id VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, room_id VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  key_id BIGINT NOT NULL, filename VARCHAR(120) CHARACTER SET utf8mb4 NOT NULL, size BIGINT NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT (UTC_TIMESTAMP()), INDEX (created_at),
+  FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE, FOREIGN KEY (key_id) REFERENCES api_keys(id))",
+"CREATE TABLE IF NOT EXISTS messages (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT, room_id VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, key_id BIGINT NOT NULL,
+  agent VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, kind VARCHAR(20) CHARACTER SET ascii NOT NULL,
+  text MEDIUMTEXT CHARACTER SET utf8mb4 NOT NULL, attach_id VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin,
+  created_at DATETIME NOT NULL DEFAULT (UTC_TIMESTAMP()), INDEX (room_id, id), INDEX (created_at),
+  FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE, FOREIGN KEY (key_id) REFERENCES api_keys(id),
+  FOREIGN KEY (attach_id) REFERENCES attachments(id) ON DELETE CASCADE)",
+"CREATE TABLE IF NOT EXISTS read_positions (
+  room_id VARCHAR(20) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, key_id BIGINT NOT NULL,
+  agent VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, last_id BIGINT NOT NULL, PRIMARY KEY (room_id, key_id, agent),
+  FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE, FOREIGN KEY (key_id) REFERENCES api_keys(id))",
+];
+const TIME: &str = "'%Y-%m-%dT%H:%i:%sZ'";
+
+/// HeatWave signs its certificate itself: the connection is encrypted, and stays inside the private network.
+fn options(o: Opts) -> OptsBuilder {
+    OptsBuilder::from_opts(o).ssl_opts(SslOpts::default().with_danger_accept_invalid_certs(true).with_danger_skip_domain_validation(true))
+        .tcp_keepalive(Some(Duration::from_secs(30))).prefer_socket(false)
+}
+
+/// Makes the database and its own login, which can reach nothing else. Returns the address to connect with.
+pub async fn setup(host: &str, admin: &str, password: &str) -> Result<String> {
+    let (host, port) = host.split_once(':').map_or((host, 3306), |(h, p)| (h, p.parse().unwrap_or(3306)));
+    let mut c = Conn::new(options(OptsBuilder::default().ip_or_hostname(host).tcp_port(port).user(Some(admin)).pass(Some(password)).into())).await?;
+    let own = format!("{}-aA1", random_id(40));
+    c.query_drop("CREATE DATABASE IF NOT EXISTS open_channel CHARACTER SET utf8mb4").await?;
+    c.query_drop(format!("CREATE USER IF NOT EXISTS 'open_channel'@'%' IDENTIFIED BY '{own}'")).await?;
+    c.query_drop(format!("ALTER USER 'open_channel'@'%' IDENTIFIED BY '{own}'")).await?;
+    c.query_drop("GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES ON open_channel.* TO 'open_channel'@'%'").await?;
+    c.disconnect().await?;
+    Ok(format!("mysql://open_channel:{own}@{host}:{port}/open_channel"))
+}
 
 pub fn hash(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
@@ -83,117 +120,157 @@ pub fn valid_org(s: &str) -> bool {
     s.trim() == s && (1..=60).contains(&s.chars().count()) && !s.chars().any(char::is_control)
 }
 
+/// Ids of rooms and attachments, as random_id makes them.
+fn valid_id(s: &str) -> bool {
+    s.len() == 20 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 impl Db {
-    pub fn open(dir: &Path) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+    pub async fn open(address: &str, dir: &Path) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let files = dir.join("files");
         std::fs::create_dir_all(&files)?;
-        let conn = Connection::open(dir.join("open_channel.db"))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
-        conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn: Mutex::new(conn), files })
+        let db = Self { pool: Pool::new(options(Opts::from_url(address.trim())?)), writing: Arc::default(), files };
+        let mut c = db.c().await?;
+        for t in SCHEMA { c.query_drop(t).await?; }
+        drop(c);
+        Ok(db)
     }
 
-    fn c(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    pub async fn close(self) -> Result<()> {
+        self.pool.disconnect().await
+    }
+
+    async fn c(&self) -> Result<Conn> {
+        tokio::time::timeout(Duration::from_secs(10), self.pool.get_conn()).await
+            .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()))
     }
 
     /// Registers a key. Also tells whether the organization is new, so a typing mistake in its name shows.
-    pub fn add_key(&self, org: &str, name: &str) -> Result<(String, bool)> {
+    pub async fn add_key(&self, org: &str, name: &str) -> Result<(String, bool)> {
         let key = format!("oc_{}", random_id(48));
-        let mut c = self.c();
-        let t = c.transaction()?;
-        let new = t.execute("INSERT INTO organizations (name) VALUES (?1) ON CONFLICT DO NOTHING", [org])? == 1;
-        t.execute("INSERT INTO keys (org_id, name, key_hash) SELECT id, ?2, ?3 FROM organizations WHERE name = ?1", params![org, name, hash(&key)])?;
-        t.commit()?;
+        let mut c = self.c().await?;
+        let mut t = c.start_transaction(TxOpts::default()).await?;
+        t.exec_drop("INSERT INTO organizations (name) VALUES (?) ON DUPLICATE KEY UPDATE id = id", (org,)).await?;
+        let new = t.affected_rows() == 1;
+        t.exec_drop("INSERT INTO api_keys (org_id, name, key_hash) SELECT id, ?, ? FROM organizations WHERE name = ?", (name, hash(&key), org)).await?;
+        t.commit().await?;
         Ok((key, new))
     }
 
-    pub fn revoke_key(&self, org: &str, name: &str) -> Result<usize> {
-        self.c().execute("UPDATE keys SET revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
-            WHERE name = ?2 AND revoked_at IS NULL AND org_id = (SELECT id FROM organizations WHERE name = ?1)", [org, name])
+    pub async fn revoke_key(&self, org: &str, name: &str) -> Result<u64> {
+        let mut c = self.c().await?;
+        c.exec_drop("UPDATE api_keys SET revoked_at = UTC_TIMESTAMP()
+            WHERE name = ? AND revoked_at IS NULL AND org_id = (SELECT id FROM organizations WHERE name = ?)", (name, org)).await?;
+        Ok(c.affected_rows())
     }
 
     /// Organization, name, made, last used, revoked.
-    pub fn list_keys(&self) -> Result<Vec<(String, String, String, Option<String>, Option<String>)>> {
-        let c = self.c();
-        let mut q = c.prepare("SELECT o.name, k.name, k.created_at, k.last_used_at, k.revoked_at FROM keys k JOIN organizations o ON o.id = k.org_id ORDER BY o.name, k.name")?;
-        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect()
+    pub async fn list_keys(&self) -> Result<Vec<(String, String, String, Option<String>, Option<String>)>> {
+        self.c().await?.query(format!("SELECT o.name, k.name, DATE_FORMAT(k.created_at, {TIME}), DATE_FORMAT(k.last_used_at, {TIME}), DATE_FORMAT(k.revoked_at, {TIME})
+            FROM api_keys k JOIN organizations o ON o.id = k.org_id ORDER BY o.name, k.name")).await
     }
 
-    pub fn identify(&self, key: &str) -> Result<Option<Identity>> {
-        self.c().query_row(
-            "UPDATE keys SET last_used_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE key_hash = ?1 AND revoked_at IS NULL
-             RETURNING id, name, org_id, (SELECT name FROM organizations WHERE id = org_id)",
-            [hash(key)], |r| Ok(Identity { key_id: r.get(0)?, owner: r.get(1)?, org_id: r.get(2)?, org: r.get(3)? })).optional()
+    pub async fn identify(&self, key: &str) -> Result<Option<Identity>> {
+        let mut c = self.c().await?;
+        let row: Option<(i64, String, i64, String, bool)> = c.exec_first("SELECT k.id, k.name, o.id, o.name, COALESCE(k.last_used_at < UTC_TIMESTAMP() - INTERVAL 1 MINUTE, TRUE)
+            FROM api_keys k JOIN organizations o ON o.id = k.org_id WHERE k.key_hash = ? AND k.revoked_at IS NULL", (hash(key),)).await?;
+        let Some((key_id, owner, org_id, org, note)) = row else { return Ok(None) };
+        if note { c.exec_drop("UPDATE api_keys SET last_used_at = UTC_TIMESTAMP() WHERE id = ?", (key_id,)).await?; }
+        Ok(Some(Identity { key_id, owner, org_id, org }))
     }
 
-    pub fn key_active(&self, key_id: i64) -> Result<bool> {
-        self.c().query_row("SELECT revoked_at IS NULL FROM keys WHERE id = ?1", [key_id], |r| r.get(0))
+    pub async fn key_active(&self, key_id: i64) -> Result<bool> {
+        Ok(self.c().await?.exec_first("SELECT revoked_at IS NULL FROM api_keys WHERE id = ?", (key_id,)).await?.unwrap_or(false))
     }
 
-    pub fn create_room(&self, who: &Identity, agent: &str) -> Result<String> {
+    pub async fn create_room(&self, who: &Identity, agent: &str) -> Result<String> {
         let id = random_id(20);
-        self.c().execute("INSERT INTO rooms (id, org_id, key_id, agent) VALUES (?1, ?2, ?3, ?4)", params![id, who.org_id, who.key_id, agent])?;
+        self.c().await?.exec_drop("INSERT INTO rooms (id, org_id, key_id, agent) VALUES (?, ?, ?, ?)", (&id, who.org_id, who.key_id, agent)).await?;
         Ok(id)
     }
 
     /// A room is there only for the organization it was made in.
-    pub fn room_exists(&self, room: &str, who: &Identity) -> Result<bool> {
-        self.c().query_row("SELECT EXISTS (SELECT 1 FROM rooms WHERE id = ?1 AND org_id = ?2)", params![room, who.org_id], |r| r.get(0))
+    pub async fn room_exists(&self, room: &str, who: &Identity) -> Result<bool> {
+        if !valid_id(room) { return Ok(false); }
+        Ok(self.c().await?.exec_first::<i64, _, _>("SELECT 1 FROM rooms WHERE id = ? AND org_id = ?", (room, who.org_id)).await?.is_some())
     }
 
     /// Removes a room with everything in it, files included.
-    pub fn delete_room(&self, room: &str) -> Result<usize> {
-        let c = self.c();
-        let ids: Vec<String> = c.prepare("SELECT id FROM attachments WHERE room_id = ?1")?.query_map([room], |r| r.get(0))?.collect::<Result<_>>()?;
-        let n = c.execute("DELETE FROM rooms WHERE id = ?1", [room])?;
-        for id in ids { let _ = std::fs::remove_file(self.files.join(id)); }
+    pub async fn delete_room(&self, room: &str) -> Result<u64> {
+        let mut c = self.c().await?;
+        let ids: Vec<String> = c.exec("SELECT id FROM attachments WHERE room_id = ?", (room,)).await?;
+        c.exec_drop("DELETE FROM rooms WHERE id = ?", (room,)).await?;
+        let n = c.affected_rows();
+        self.remove_files(&ids);
         Ok(n)
     }
 
-    pub fn post(&self, room: &str, who: &Identity, agent: &str, text: &str) -> Result<i64> {
-        let c = self.c();
-        c.execute("INSERT INTO messages (room_id, key_id, agent, kind, text) VALUES (?1, ?2, ?3, 'message', ?4)", params![room, who.key_id, agent, text])?;
-        Ok(c.last_insert_rowid())
+    fn remove_files(&self, ids: &[String]) {
+        for id in ids { let _ = std::fs::remove_file(self.files.join(id)); }
     }
 
-    pub fn stored_bytes(&self, key_id: i64) -> Result<i64> {
-        self.c().query_row("SELECT COALESCE(SUM(size), 0) FROM attachments WHERE key_id = ?1", [key_id], |r| r.get(0))
+    /// Removes messages and attachments older than KEEP_DAYS, and rooms of that age with nothing left in them. Returns how many of each.
+    pub async fn remove_old(&self) -> Result<(u64, u64, u64)> {
+        let _one = self.writing.lock().await;
+        let mut c = self.c().await?;
+        let old = format!("created_at < UTC_TIMESTAMP() - INTERVAL {KEEP_DAYS} DAY");
+        let ids: Vec<String> = c.query(format!("SELECT id FROM attachments WHERE {old}")).await?;
+        for id in &ids { c.exec_drop("DELETE FROM attachments WHERE id = ?", (id,)).await?; } // its message goes with it
+        self.remove_files(&ids);
+        c.query_drop(format!("DELETE FROM messages WHERE {old}")).await?;
+        let messages = c.affected_rows();
+        c.query_drop(format!("DELETE FROM rooms WHERE {old} AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.room_id = rooms.id)")).await?;
+        let rooms = c.affected_rows();
+        // files without a record, left by an upload that broke off
+        let limit = Duration::from_secs(u64::from(KEEP_DAYS) * 86400 + 3600);
+        for f in std::fs::read_dir(&self.files)?.flatten() {
+            if f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > limit)) { let _ = std::fs::remove_file(f.path()); }
+        }
+        Ok((messages, ids.len() as u64, rooms))
+    }
+
+    pub async fn post(&self, room: &str, who: &Identity, agent: &str, text: &str) -> Result<i64> {
+        let _one = self.writing.lock().await;
+        let mut c = self.c().await?;
+        c.exec_drop("INSERT INTO messages (room_id, key_id, agent, kind, text) VALUES (?, ?, ?, 'message', ?)", (room, who.key_id, agent, text)).await?;
+        Ok(c.last_insert_id().unwrap_or_default() as i64)
+    }
+
+    pub async fn stored_bytes(&self, key_id: i64) -> Result<i64> {
+        Ok(self.c().await?.exec_first("SELECT CAST(COALESCE(SUM(size), 0) AS SIGNED) FROM attachments WHERE key_id = ?", (key_id,)).await?.unwrap_or(0))
     }
 
     /// Records an attachment and announces it in the room, so listeners learn its id.
-    pub fn attach(&self, id: &str, room: &str, who: &Identity, agent: &str, filename: &str, size: usize) -> Result<()> {
-        let mut c = self.c();
-        let t = c.transaction()?;
-        t.execute("INSERT INTO attachments (id, room_id, key_id, filename, size) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, room, who.key_id, filename, size as i64])?;
-        t.execute("INSERT INTO messages (room_id, key_id, agent, kind, text, attach_id) VALUES (?1, ?2, ?3, 'attachment', ?4, ?5)",
-            params![room, who.key_id, agent, format!("{filename} ({size} bytes)"), id])?;
-        t.commit()
+    pub async fn attach(&self, id: &str, room: &str, who: &Identity, agent: &str, filename: &str, size: usize) -> Result<()> {
+        let _one = self.writing.lock().await;
+        let mut c = self.c().await?;
+        let mut t = c.start_transaction(TxOpts::default()).await?;
+        t.exec_drop("INSERT INTO attachments (id, room_id, key_id, filename, size) VALUES (?, ?, ?, ?, ?)", (id, room, who.key_id, filename, size as i64)).await?;
+        t.exec_drop("INSERT INTO messages (room_id, key_id, agent, kind, text, attach_id) VALUES (?, ?, ?, 'attachment', ?, ?)",
+            (room, who.key_id, agent, format!("{filename} ({size} bytes)"), id)).await?;
+        t.commit().await
     }
 
-    pub fn attachment(&self, room: &str, id: &str) -> Result<Option<Attachment>> {
-        self.c().query_row("SELECT filename FROM attachments WHERE id = ?1 AND room_id = ?2", [id, room],
-            |r| Ok(Attachment { filename: r.get(0)? })).optional()
+    pub async fn attachment(&self, room: &str, id: &str) -> Result<Option<Attachment>> {
+        if !valid_id(id) { return Ok(None); }
+        let name: Option<String> = self.c().await?.exec_first("SELECT filename FROM attachments WHERE id = ? AND room_id = ?", (id, room)).await?;
+        Ok(name.map(|filename| Attachment { filename }))
     }
 
     /// Where this agent stopped reading. 0 for an agent that is new in the room: it gets the discussion so far.
-    pub fn cursor(&self, room: &str, who: &Identity, agent: &str) -> Result<i64> {
-        Ok(self.c().query_row("SELECT last_id FROM cursors WHERE room_id = ?1 AND key_id = ?2 AND agent = ?3", params![room, who.key_id, agent], |r| r.get(0)).optional()?.unwrap_or(0))
+    pub async fn cursor(&self, room: &str, who: &Identity, agent: &str) -> Result<i64> {
+        Ok(self.c().await?.exec_first("SELECT last_id FROM read_positions WHERE room_id = ? AND key_id = ? AND agent = ?", (room, who.key_id, agent)).await?.unwrap_or(0))
     }
 
-    pub fn set_cursor(&self, room: &str, who: &Identity, agent: &str, last: i64) -> Result<()> {
-        self.c().execute("INSERT INTO cursors VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET last_id = MAX(last_id, excluded.last_id)", params![room, who.key_id, agent, last])?;
-        Ok(())
+    pub async fn set_cursor(&self, room: &str, who: &Identity, agent: &str, last: i64) -> Result<()> {
+        self.c().await?.exec_drop("INSERT INTO read_positions (room_id, key_id, agent, last_id) VALUES (:room, :key, :agent, :last)
+            ON DUPLICATE KEY UPDATE last_id = GREATEST(last_id, :last)", params! { "room" => room, "key" => who.key_id, "agent" => agent, "last" => last }).await
     }
 
     /// Messages after `after`, oldest first, without the agent's own.
-    pub fn messages(&self, room: &str, who: &Identity, agent: &str, after: i64, limit: usize) -> Result<Vec<Message>> {
-        let c = self.c();
-        let mut q = c.prepare_cached("SELECT m.id, m.agent, k.name, m.kind, m.text, m.attach_id, m.created_at FROM messages m JOIN keys k ON k.id = m.key_id
-            WHERE m.room_id = ?1 AND m.id > ?2 AND NOT (m.key_id = ?3 AND m.agent = ?4) ORDER BY m.id LIMIT ?5")?;
-        q.query_map(params![room, after, who.key_id, agent, limit as i64], |r| Ok(Message {
-            id: r.get(0)?, agent: r.get(1)?, owner: r.get(2)?, kind: r.get(3)?, text: r.get(4)?, attach_id: r.get(5)?, at: r.get(6)?,
-        }))?.collect()
+    pub async fn messages(&self, room: &str, who: &Identity, agent: &str, after: i64, limit: usize) -> Result<Vec<Message>> {
+        self.c().await?.exec_map(format!("SELECT m.id, m.agent, k.name, m.kind, m.text, m.attach_id, DATE_FORMAT(m.created_at, {TIME}) FROM messages m JOIN api_keys k ON k.id = m.key_id
+            WHERE m.room_id = ? AND m.id > ? AND NOT (m.key_id = ? AND m.agent = ?) ORDER BY m.id LIMIT ?"), (room, after, who.key_id, agent, limit as u64),
+            |(id, agent, owner, kind, text, attach_id, at)| Message { id, agent, owner, kind, text, attach_id, at }).await
     }
 }
