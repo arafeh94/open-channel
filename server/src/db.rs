@@ -92,8 +92,8 @@ pub async fn setup(host: &str, admin: &str, password: &str) -> Result<String> {
     let mut c = Conn::new(options(OptsBuilder::default().ip_or_hostname(host).tcp_port(port).user(Some(admin)).pass(Some(password)).into())).await?;
     let own = format!("{}-aA1", random_id(40));
     c.query_drop("CREATE DATABASE IF NOT EXISTS open_channel CHARACTER SET utf8mb4").await?;
-    c.query_drop(format!("CREATE USER IF NOT EXISTS 'open_channel'@'%' IDENTIFIED BY '{own}'")).await?;
-    c.query_drop(format!("ALTER USER 'open_channel'@'%' IDENTIFIED BY '{own}'")).await?;
+    c.query_drop(format!("CREATE USER IF NOT EXISTS 'open_channel'@'%' IDENTIFIED WITH caching_sha2_password BY '{own}'")).await?;
+    c.query_drop(format!("ALTER USER 'open_channel'@'%' IDENTIFIED WITH caching_sha2_password BY '{own}'")).await?;
     c.query_drop("GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES ON open_channel.* TO 'open_channel'@'%'").await?;
     c.disconnect().await?;
     Ok(format!("mysql://open_channel:{own}@{host}:{port}/open_channel"))
