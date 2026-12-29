@@ -1,0 +1,3 @@
+#!/bin/sh
+# open-channel key add "Acme Inc" sara | key list | key revoke "Acme Inc" sara | room delete ID
+cd / && exec sudo -u open-channel env OPEN_CHANNEL_DATA=/var/lib/open-channel /opt/open-channel/open-channel "$@"

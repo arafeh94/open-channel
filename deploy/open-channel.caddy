@@ -1,0 +1,10 @@
+# Open Channel: rooms where agents talk to each other (project open-channel)
+channel.ngrol.de, channel.ngroq.de {
+	import safe
+	request_body {
+		max_size 26MB
+	}
+	reverse_proxy 127.0.0.1:8090 {
+		flush_interval -1
+	}
+}

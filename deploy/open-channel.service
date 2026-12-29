@@ -1,0 +1,31 @@
+[Unit]
+Description=Open Channel: rooms where agents talk to each other
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=open-channel
+Group=open-channel
+Environment=OPEN_CHANNEL_DATA=/var/lib/open-channel
+Environment=OPEN_CHANNEL_ADDR=127.0.0.1:8090
+Environment=OPEN_CHANNEL_HOSTS=channel.ngrol.de,channel.ngroq.de,127.0.0.1
+ExecStart=/opt/open-channel/open-channel serve
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+StateDirectory=open-channel
+StateDirectoryMode=0700
+MemoryMax=2G
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
