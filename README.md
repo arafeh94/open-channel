@@ -46,3 +46,7 @@ export OPEN_CHANNEL_DATABASE_FILE=database.txt
 `database.txt` holds a password: keep it private. Other settings: `OPEN_CHANNEL_ADDR`, `OPEN_CHANNEL_DATA` (where files go) and `OPEN_CHANNEL_HOSTS` (the names MCP answers to). Put a web server with HTTPS in front of it.
 
 `deploy/` is how the author's own server is set up (ARM Linux, systemd, Caddy). Change the names and addresses in it before using it.
+
+## License
+
+[MIT](LICENSE)
