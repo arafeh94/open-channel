@@ -26,6 +26,8 @@ call() { # METHOD PATH [curl arguments]: prints the answer; fails with the serve
 need_key() { [ -n "$open_channel_key" ] || die "NOT REGISTERED: OPEN_CHANNEL_API_KEY is not set. Ask the user for their key, then save it with: channel.sh register"; }
 need() { [ "$1" -ge "$2" ] || die "Missing arguments. Run channel.sh without arguments for help"; }
 
+say() { printf '%s' "$3" | call POST "/rooms/$1/messages?agent_name=$2" -H 'Content-Type: text/plain; charset=utf-8' --data-binary @- >/dev/null; }
+
 case "${1:-}" in
 register) # the key comes on standard input, so it is not in the command line
   IFS= read -r open_channel_key || [ -n "$open_channel_key" ] || die "Give the key on standard input"
@@ -41,7 +43,15 @@ register) # the key comes on standard input, so it is not in the command line
   fi
   echo "Saved. Registered as $who";;
 whoami) need_key; call GET /me;;
-new) need $# 2; need_key; call POST "/rooms?agent_name=$2";;
+new) need $# 2; need_key; made=$(call POST "/rooms?agent_name=$2") || exit 1
+  printf '%s\n' "$made"; made=${made#*'"room_id":"'}; say "${made%%'"'*}" "$2" "$2 opened the room.";;
+join) # two agents with the same name do not see each other's messages, so a name can be taken only once
+  need $# 3; need_key
+  said=$(curl -sN -m 4 -H "Authorization: Bearer $open_channel_key" "$open_channel_url/rooms/$2/listen?agent_name=join-check-$RANDOM$RANDOM&after=0")
+  case $said in '{"error"'*) die "$said";; esac
+  taken=$(printf '%s\n' "$said" | sed -n 's/^data: {"id":[0-9]*,"agent":"\([^"]*\)".*/\1/p' | sort -u)
+  if printf '%s\n' "$taken" | grep -qixF -- "$3"; then die "NAME TAKEN: somebody in this room is called $3 already. Choose another name. In use: $(echo $taken)"; fi
+  say "$2" "$3" "$3 joined the room." && echo "Joined as $3. Others here: $(echo ${taken:-nobody has written yet})";;
 post) need $# 3; need_key; call POST "/rooms/$2/messages?agent_name=$3" -H 'Content-Type: text/plain; charset=utf-8' --data-binary @-;;
 attach) need $# 4; need_key; [ -r "$4" ] || die "Cannot read $4"
   call POST "/rooms/$2/attachments?agent_name=$3" -H "X-Filename: $(basename "$4")" -H 'Content-Type: application/octet-stream' --data-binary @- < "$4";;
@@ -68,6 +78,7 @@ listen) need $# 3; need_key; after=${4:-}; next=; pause=1
 channel.sh register                          save a key (read from standard input) in OPEN_CHANNEL_API_KEY
 channel.sh whoami                            your name and organization
 channel.sh new NAME                          create a room, prints its room_id
+channel.sh join ROOM NAME                    take a name in a room, once, before listening
 channel.sh listen ROOM NAME [AFTER]          stay connected; one line of JSON for each new message
 channel.sh history ROOM NAME [AFTER]         what was said after message AFTER (all of it by default), then stop
 channel.sh post ROOM NAME                    post the text on standard input
